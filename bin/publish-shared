@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source=../code/toolbox/lib/otel.sh
+_OTEL_LIB="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/../code/toolbox/lib/otel.sh"
+{ [ -f "$_OTEL_LIB" ] && source "$_OTEL_LIB" && otel_start_span "${0##*/}" && trap 'otel_end_span $?' EXIT; } || true
+
+usage() {
+  echo "Usage: publish-shared [--tmp] <public|private> <input-file> [slug]"
+}
+
+is_raw_media_extension() {
+  local path="$1"
+  local name ext
+  name="$(basename "$path")"
+  ext="${name##*.}"
+
+  if [[ "$name" == "$ext" ]]; then
+    return 1
+  fi
+
+  case "${ext,,}" in
+    avif|bmp|gif|heic|heif|htm|html|ico|jpeg|jpg|jxl|m4v|m4a|mov|mp3|mp4|ogg|oga|ogv|png|svg|tif|tiff|wav|webm|webp)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+append_input_extension_if_media() {
+  local input="$1"
+  local slug="$2"
+  local name ext
+  name="$(basename "$input")"
+  ext="${name##*.}"
+
+  if ! is_raw_media_extension "$input"; then
+    printf '%s\n' "$slug"
+    return 0
+  fi
+
+  if [[ "$name" == "$ext" ]]; then
+    printf '%s\n' "$slug"
+    return 0
+  fi
+
+  if [[ "${slug##*/}" == *.* ]]; then
+    printf '%s\n' "$slug"
+    return 0
+  fi
+
+  printf '%s.%s\n' "$slug" "$ext"
+}
+
+TMP_MODE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tmp)
+      TMP_MODE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "Unknown option: $1"
+      usage
+      exit 1
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  usage
+  exit 1
+fi
+
+SCOPE="$1"
+INPUT="$2"
+SLUG="${3:-}"
+
+# Default base URLs match the live Caddy vhost (shared.claude.do -> :18080,
+# /public/* and /private/* handle_path blocks; private is behind CF Access).
+case "$SCOPE" in
+  public)
+    DEST_DIR="${HOME}/shared/public"
+    BASE_URL="${SHARED_PUBLIC_BASE_URL:-https://shared.claude.do/public}"
+    ;;
+  private)
+    DEST_DIR="${HOME}/shared/private"
+    BASE_URL="${SHARED_PRIVATE_BASE_URL:-https://shared.claude.do/private}"
+    ;;
+  *)
+    echo "Invalid scope: $SCOPE (use 'public' or 'private')"
+    exit 1
+    ;;
+esac
+
+if [[ "$TMP_MODE" -eq 1 ]]; then
+  DEST_DIR="${DEST_DIR}/tmp"
+  URL_PREFIX="tmp/"
+else
+  URL_PREFIX=""
+fi
+
+if [[ ! -f "$INPUT" ]]; then
+  echo "Input file not found: $INPUT"
+  exit 1
+fi
+
+if [[ -z "$SLUG" ]]; then
+  NAME="$(basename "$INPUT")"
+  STEM="${NAME%.*}"
+  STAMP="$(date +%Y%m%d-%H%M%S)"
+  SLUG="${STEM}-${STAMP}"
+fi
+
+SLUG="$(append_input_extension_if_media "$INPUT" "$SLUG")"
+SLUG="$(echo "$SLUG" | tr ' ' '-' | tr -cd '[:alnum:]._/-')"
+mkdir -p "$DEST_DIR"
+cp "$INPUT" "${DEST_DIR}/${SLUG}"
+chmod 0644 "${DEST_DIR}/${SLUG}"
+
+echo "Published: ${DEST_DIR}/${SLUG}"
+if [[ -n "$BASE_URL" ]]; then
+  echo "URL: ${BASE_URL%/}/${URL_PREFIX}${SLUG}"
+else
+  echo "Set SHARED_PUBLIC_BASE_URL or SHARED_PRIVATE_BASE_URL to print full URLs."
+fi
